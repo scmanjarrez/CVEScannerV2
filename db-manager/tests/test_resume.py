@@ -38,6 +38,7 @@ from db_manager.infrastructure.storage import (
 from db_manager.infrastructure.writer import populate_database_worker
 
 _real_sleep = asyncio.sleep
+_INTERIOR_OFFSET = 2
 
 
 async def _skip_backoff(delay: float) -> None:
@@ -71,6 +72,7 @@ class FakeNvd:
         paused: Event announcing that the download can be cancelled.
         release: Event keeping the simulated request suspended.
         urls: Metadata and page URLs used to verify fixed query windows.
+        confirmed_short_interior: Short cpes page at offset two, confirmed.
     """
 
     def __init__(self: Self, fail_endpoint: str | None = None) -> None:
@@ -89,6 +91,7 @@ class FakeNvd:
         self.paused = asyncio.Event()
         self.release = asyncio.Event()
         self.urls: list[str] = []
+        self.confirmed_short_interior: bool = False
 
     async def get(
         self: Self,
@@ -133,12 +136,15 @@ class FakeNvd:
                 await self.release.wait()
             if self.invalid_page:
                 payload["startIndex"] = start + 1
-        stop = min(start + page_size, total)
+        stop = min(
+            start + self._record_limit(endpoint, start, page_size), total
+        )
         if self.short_page and page_size != 1:
             stop = start
         if self.short_page_attempts > 0 and page_size != 1:
             self.short_page_attempts -= 1
             stop = start
+        payload.update(self._confirmed_fields(endpoint, start, page_size))
         if endpoint == "cpes":
             payload["products"] = [
                 {"cpe": {"cpeName": f"cpe:2.3:a:vendor:product:{i}:*"}}
@@ -177,6 +183,60 @@ class FakeNvd:
             if page_size != 1:
                 payload["resultsPerPage"] = stop - start
         return httpx2.Response(200, content=json.dumps(payload).encode())
+
+    def _is_confirmed_short_interior(
+        self: Self, endpoint: str, start: int, page_size: int
+    ) -> bool:
+        """Report whether a response is the confirmed short interior page.
+
+        Args:
+            endpoint: NVD collection name of the request.
+            start: Requested startIndex of the page.
+            page_size: Requested resultsPerPage of the page.
+
+        Returns:
+            True when the cpes page at offset two must be returned short.
+        """
+        return (
+            self.confirmed_short_interior
+            and endpoint == "cpes"
+            and start == _INTERIOR_OFFSET
+            and page_size != 1
+        )
+
+    def _record_limit(
+        self: Self, endpoint: str, start: int, page_size: int
+    ) -> int:
+        """Return how many records a response may contain.
+
+        Args:
+            endpoint: NVD collection name of the request.
+            start: Requested startIndex of the page.
+            page_size: Requested resultsPerPage of the page.
+
+        Returns:
+            One for the confirmed short interior page, otherwise page_size.
+        """
+        if self._is_confirmed_short_interior(endpoint, start, page_size):
+            return 1
+        return page_size
+
+    def _confirmed_fields(
+        self: Self, endpoint: str, start: int, page_size: int
+    ) -> dict[str, int]:
+        """Return the resultsPerPage field confirming a short interior page.
+
+        Args:
+            endpoint: NVD collection name of the request.
+            start: Requested startIndex of the page.
+            page_size: Requested resultsPerPage of the page.
+
+        Returns:
+            A resultsPerPage mapping for the short page, or an empty mapping.
+        """
+        if self._is_confirmed_short_interior(endpoint, start, page_size):
+            return {"resultsPerPage": 1}
+        return {}
 
 
 class ResumeTests(unittest.IsolatedAsyncioTestCase):
@@ -443,7 +503,8 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
         """Accept an empty final page confirmed by resultsPerPage.
 
         The announced total exceeds the real records, so the page at offset
-        six is empty. It must be checkpointed without any retry and yield the
+        six is empty. It is accepted without retry but never checkpointed:
+        a resumed run requests exactly that page and no other, and yields the
         same rows as a clean run.
         """
         await self.run_update(FakeNvd())
@@ -469,9 +530,16 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
             len(set(transport.page_requests)),
             len(transport.page_requests),
         )
+        async with Database(self.path) as database:
+            starts = (
+                await database.session.scalars(
+                    select(NvdPageModel.start_index)
+                )
+            ).all()
+        self.assertNotIn(6, starts)
         transport.page_requests.clear()
         await self.run_update(transport)
-        self.assertEqual(transport.page_requests, [])
+        self.assertEqual(transport.page_requests, [("cpes", 6)])
         async with Database(self.path) as database:
             actual = (
                 await database.session.scalar(
@@ -483,6 +551,29 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(actual, expected)
             self.assertIsNone(await database.pending_nvd_sync())
+
+    async def test_confirmed_short_interior_page_fails(self: Self) -> None:
+        """Reject a confirmed short page that is not the final page.
+
+        The cpes page at offset two returns one record while resultsPerPage
+        confirms that size. Only the final page may be short, so the page is
+        retried until the budget is exhausted and never checkpointed.
+        """
+        transport = FakeNvd()
+        transport.confirmed_short_interior = True
+        with self.assertRaises(ExceptionGroup):
+            await self.run_update(transport)
+        self.assertEqual(
+            transport.page_requests.count(("cpes", 2)),
+            MAX_HTTP_RETRIES + 1,
+        )
+        async with Database(self.path) as database:
+            starts = (
+                await database.session.scalars(
+                    select(NvdPageModel.start_index)
+                )
+            ).all()
+        self.assertNotIn(2, starts)
 
     async def test_short_page_retry_matches_clean_run_rows(
         self: Self,
