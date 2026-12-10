@@ -519,7 +519,7 @@ def _cve_commands(
 async def _fetch_nvd_page(
     request: NvdPageRequest,
     context: NvdRequestContext,
-) -> tuple[int, list[DatabaseCommand]]:
+) -> tuple[int, list[DatabaseCommand], bool]:
     """Download one NVD page once and convert it to database commands.
 
     Args:
@@ -527,7 +527,8 @@ async def _fetch_nvd_page(
         context: Shared HTTP and rate-limit dependencies.
 
     Returns:
-        The number of NVD records in the page and their database commands.
+        The number of NVD records in the page, their database commands,
+        and whether NVD confirmed that count as its resultsPerPage value.
 
     Raises:
         RuntimeError: If NVD times out, errors, or sends invalid JSON.
@@ -559,12 +560,15 @@ async def _fetch_nvd_page(
         message = f"NVD returned a different page: {request.url}"
         raise RuntimeError(message)
     if request.endpoint == "cpes":
-        return cpe_commands(response.content, request.url)
-    return _cve_commands(
-        response.content,
-        request.url,
-        populate=request.populate,
-    )
+        count, commands = cpe_commands(response.content, request.url)
+    else:
+        count, commands = _cve_commands(
+            response.content,
+            request.url,
+            populate=request.populate,
+        )
+    confirmed = metadata.results_per_page == count
+    return count, commands, confirmed
 
 
 async def _query_api(
@@ -577,8 +581,10 @@ async def _query_api(
     """Fetch one NVD page asynchronously and queue its database rows.
 
     Short pages are retried up to MAX_HTTP_RETRIES times, because NVD
-    occasionally answers HTTP 200 with a truncated page. Only a complete
-    page is queued.
+    occasionally answers HTTP 200 with a truncated page. A short page that
+    NVD confirms through resultsPerPage is accepted without retrying and
+    queued with a warning, since NVD itself announced that count. Any other
+    short page is never queued.
 
     Args:
         request: NVD URL, page size, endpoint type, and population mode.
@@ -597,18 +603,35 @@ async def _query_api(
     succeeded = False
     try:
         async with semaphore:
-            count, commands = await _fetch_nvd_page(request, context)
+            count, commands, confirmed = await _fetch_nvd_page(
+                request,
+                context,
+            )
             for attempt in range(MAX_HTTP_RETRIES):
-                if count >= request.batch:
+                if count >= request.batch or confirmed:
                     break
                 backoff = HTTP_RETRY_BACKOFF_BASE_SECONDS * 2.0**attempt
                 await asyncio.sleep(backoff)
-                count, commands = await _fetch_nvd_page(request, context)
+                count, commands, confirmed = await _fetch_nvd_page(
+                    request,
+                    context,
+                )
             # Hand the writer a complete page, never half a CVE replacement.
-            if count < request.batch:
+            if count < request.batch and not confirmed:
                 reason = f"incomplete page ({count}/{request.batch})"
                 message = f"NVD returned an {reason}: {request.url}"
                 raise RuntimeError(message)
+            if count < request.batch:
+                details = ", ".join(
+                    [
+                        f"endpoint={request.endpoint}",
+                        f"start_index={request.start_index}",
+                        f"count={count}",
+                        f"batch={request.batch}",
+                    ]
+                )
+                note = f"NVD confirmed a short page: {details}"
+                console.print(f"[yellow]{note}[/]")
             await context.queue.put(
                 NvdPageBatch(
                     collection=request.collection,

@@ -66,6 +66,7 @@ class FakeNvd:
         invalid_page: Whether the response contains an incorrect offset.
         short_page: Whether a data page is truncated.
         short_page_attempts: Data-page responses still to be truncated.
+        overcount_total: Extra CPE records announced by totalResults.
         pause_endpoint: Collection paused on its second page for cancellation.
         paused: Event announcing that the download can be cancelled.
         release: Event keeping the simulated request suspended.
@@ -83,6 +84,7 @@ class FakeNvd:
         self.invalid_page = False
         self.short_page = False
         self.short_page_attempts: int = 0
+        self.overcount_total: int = 0
         self.pause_endpoint: str | None = None
         self.paused = asyncio.Event()
         self.release = asyncio.Event()
@@ -170,6 +172,10 @@ class FakeNvd:
                 }
                 for i in range(start, stop)
             ]
+        if endpoint == "cpes" and self.overcount_total > 0:
+            payload["totalResults"] = total + self.overcount_total
+            if page_size != 1:
+                payload["resultsPerPage"] = stop - start
         return httpx2.Response(200, content=json.dumps(payload).encode())
 
 
@@ -432,6 +438,51 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
                 ),
                 0,
             )
+
+    async def test_confirmed_short_last_page_is_accepted(self: Self) -> None:
+        """Accept an empty final page confirmed by resultsPerPage.
+
+        The announced total exceeds the real records, so the page at offset
+        six is empty. It must be checkpointed without any retry and yield the
+        same rows as a clean run.
+        """
+        await self.run_update(FakeNvd())
+        async with Database(self.path) as database:
+            expected = (
+                await database.session.scalar(
+                    select(func.count()).select_from(ProductModel)
+                ),
+                await database.session.scalar(
+                    select(func.count()).select_from(CveModel)
+                ),
+            )
+        self.path = Path(self.directory.name) / "second.db"
+        self.args = DatabaseArguments(database=self.path, skip_scrape=True)
+        async with Database(self.path) as database:
+            await database.setup()
+        transport = FakeNvd()
+        transport.overcount_total = 2
+        with self.assertRaises(SimulatedInterruptError):
+            await self.run_update(transport, reference_error=True)
+        self.assertIn(("cpes", 6), transport.page_requests)
+        self.assertEqual(
+            len(set(transport.page_requests)),
+            len(transport.page_requests),
+        )
+        transport.page_requests.clear()
+        await self.run_update(transport)
+        self.assertEqual(transport.page_requests, [])
+        async with Database(self.path) as database:
+            actual = (
+                await database.session.scalar(
+                    select(func.count()).select_from(ProductModel)
+                ),
+                await database.session.scalar(
+                    select(func.count()).select_from(CveModel)
+                ),
+            )
+            self.assertEqual(actual, expected)
+            self.assertIsNone(await database.pending_nvd_sync())
 
     async def test_short_page_retry_matches_clean_run_rows(
         self: Self,

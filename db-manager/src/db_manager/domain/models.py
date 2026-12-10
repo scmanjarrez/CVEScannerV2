@@ -297,10 +297,17 @@ class NvdPageMetadataResponse(NvdMetadataResponse):
     Attributes:
         total_results: Number of records matching the query.
         start_index: Offset of the first record in this response.
+        results_per_page: Number of records NVD actually returned, if sent.
     """
 
     start_index: int = Field(
         alias="startIndex", ge=0, description="Actual response page offset."
+    )
+    results_per_page: int | None = Field(
+        default=None,
+        alias="resultsPerPage",
+        ge=0,
+        description="Number of records NVD actually returned, if sent.",
     )
 
 
