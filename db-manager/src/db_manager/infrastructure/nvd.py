@@ -30,6 +30,8 @@ from db_manager.constants import (
     CVSS_V4_METRIC_KEY,
     EXPLOITDB_REFERENCE_PATTERN,
     HTTP_OK,
+    HTTP_RETRY_BACKOFF_BASE_SECONDS,
+    MAX_HTTP_RETRIES,
     NVD_API_URL,
     NVD_CPE_PAGE_SIZE,
     NVD_CVE_PAGE_SIZE,
@@ -514,6 +516,57 @@ def _cve_commands(
     return len(cve_data.vulnerabilities), commands
 
 
+async def _fetch_nvd_page(
+    request: NvdPageRequest,
+    context: NvdRequestContext,
+) -> tuple[int, list[DatabaseCommand]]:
+    """Download one NVD page once and convert it to database commands.
+
+    Args:
+        request: NVD URL, page size, endpoint type, and population mode.
+        context: Shared HTTP and rate-limit dependencies.
+
+    Returns:
+        The number of NVD records in the page and their database commands.
+
+    Raises:
+        RuntimeError: If NVD times out, errors, or sends invalid JSON.
+        ValueError: If NVD contains an unsupported CPE criteria string.
+        httpx2.HTTPError: If the NVD request fails for another transport
+            reason.
+    """
+    try:
+        response = await get_with_retries(
+            context.client,
+            request.url,
+            context.rate_limiter,
+            headers={"apiKey": context.api_key},
+        )
+    except httpx2.TimeoutException as error:
+        message = f"NVD request timed out: {request.url}"
+        raise RuntimeError(message) from error
+    if response.status_code != HTTP_OK:
+        message = f"NVD returned HTTP {response.status_code}: {response.text}"
+        raise RuntimeError(message)
+    try:
+        metadata = NvdPageMetadataResponse.model_validate_json(
+            response.content, strict=True
+        )
+    except ValidationError as error:
+        message = f"NVD returned invalid page metadata: {request.url}"
+        raise RuntimeError(message) from error
+    if metadata.start_index != request.start_index:
+        message = f"NVD returned a different page: {request.url}"
+        raise RuntimeError(message)
+    if request.endpoint == "cpes":
+        return cpe_commands(response.content, request.url)
+    return _cve_commands(
+        response.content,
+        request.url,
+        populate=request.populate,
+    )
+
+
 async def _query_api(
     request: NvdPageRequest,
     context: NvdRequestContext,
@@ -523,6 +576,10 @@ async def _query_api(
 ) -> None:
     """Fetch one NVD page asynchronously and queue its database rows.
 
+    Short pages are retried up to MAX_HTTP_RETRIES times, because NVD
+    occasionally answers HTTP 200 with a truncated page. Only a complete
+    page is queued.
+
     Args:
         request: NVD URL, page size, endpoint type, and population mode.
         context: Shared HTTP, rate-limit, and writer dependencies.
@@ -531,7 +588,8 @@ async def _query_api(
         task_id: Rich progress task tracking this collection.
 
     Raises:
-        RuntimeError: If NVD times out, errors, or sends invalid JSON.
+        RuntimeError: If NVD times out, errors, sends invalid JSON, or
+            still returns an incomplete page after all retries.
         ValueError: If NVD contains an unsupported CPE criteria string.
         httpx2.HTTPError: If the NVD request fails for another transport
             reason.
@@ -539,46 +597,17 @@ async def _query_api(
     succeeded = False
     try:
         async with semaphore:
-            try:
-                response = await get_with_retries(
-                    context.client,
-                    request.url,
-                    context.rate_limiter,
-                    headers={"apiKey": context.api_key},
-                )
-            except httpx2.TimeoutException as error:
-                message = f"NVD request timed out: {request.url}"
-                raise RuntimeError(message) from error
-            if response.status_code != HTTP_OK:
-                message = (
-                    f"NVD returned HTTP {response.status_code}: "
-                    f"{response.text}"
-                )
-                raise RuntimeError(message)
-            try:
-                metadata = NvdPageMetadataResponse.model_validate_json(
-                    response.content, strict=True
-                )
-            except ValidationError as error:
-                message = f"NVD returned invalid page metadata: {request.url}"
-                raise RuntimeError(message) from error
-            if metadata.start_index != request.start_index:
-                message = f"NVD returned a different page: {request.url}"
-                raise RuntimeError(message)
+            count, commands = await _fetch_nvd_page(request, context)
+            for attempt in range(MAX_HTTP_RETRIES):
+                if count >= request.batch:
+                    break
+                backoff = HTTP_RETRY_BACKOFF_BASE_SECONDS * 2.0**attempt
+                await asyncio.sleep(backoff)
+                count, commands = await _fetch_nvd_page(request, context)
             # Hand the writer a complete page, never half a CVE replacement.
-            if request.endpoint == "cpes":
-                count, commands = cpe_commands(
-                    response.content,
-                    request.url,
-                )
-            else:
-                count, commands = _cve_commands(
-                    response.content,
-                    request.url,
-                    populate=request.populate,
-                )
             if count < request.batch:
-                message = f"NVD returned an incomplete page: {request.url}"
+                reason = f"incomplete page ({count}/{request.batch})"
+                message = f"NVD returned an {reason}: {request.url}"
                 raise RuntimeError(message)
             await context.queue.put(
                 NvdPageBatch(

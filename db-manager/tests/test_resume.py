@@ -20,6 +20,7 @@ from rich.console import Console
 from sqlalchemy import func, select
 
 from db_manager.application.updater import run_database
+from db_manager.constants import MAX_HTTP_RETRIES
 from db_manager.domain.models import (
     AffectedRecord,
     CveRecord,
@@ -35,6 +36,18 @@ from db_manager.infrastructure.storage import (
     ProductModel,
 )
 from db_manager.infrastructure.writer import populate_database_worker
+
+_real_sleep = asyncio.sleep
+
+
+async def _skip_backoff(delay: float) -> None:
+    """Yield to the event loop without honouring retry backoff delays.
+
+    Args:
+        delay: Requested backoff in seconds, ignored by the test.
+    """
+    del delay
+    await _real_sleep(0)
 
 
 class SimulatedInterruptError(RuntimeError):
@@ -52,6 +65,7 @@ class FakeNvd:
         page_requests: Requested collection names and offsets.
         invalid_page: Whether the response contains an incorrect offset.
         short_page: Whether a data page is truncated.
+        short_page_attempts: Data-page responses still to be truncated.
         pause_endpoint: Collection paused on its second page for cancellation.
         paused: Event announcing that the download can be cancelled.
         release: Event keeping the simulated request suspended.
@@ -68,6 +82,7 @@ class FakeNvd:
         self.page_requests: list[tuple[str, int]] = []
         self.invalid_page = False
         self.short_page = False
+        self.short_page_attempts: int = 0
         self.pause_endpoint: str | None = None
         self.paused = asyncio.Event()
         self.release = asyncio.Event()
@@ -118,6 +133,9 @@ class FakeNvd:
                 payload["startIndex"] = start + 1
         stop = min(start + page_size, total)
         if self.short_page and page_size != 1:
+            stop = start
+        if self.short_page_attempts > 0 and page_size != 1:
+            self.short_page_attempts -= 1
             stop = start
         if endpoint == "cpes":
             payload["products"] = [
@@ -198,6 +216,9 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
             ),
             patch("db_manager.application.updater.console", console),
             patch("db_manager.infrastructure.nvd.console", console),
+            patch(
+                "db_manager.infrastructure.nvd.asyncio.sleep", _skip_backoff
+            ),
             patch("db_manager.infrastructure.nvd.NVD_CPE_PAGE_SIZE", 2),
             patch("db_manager.infrastructure.nvd.NVD_CVE_PAGE_SIZE", 2),
             patch(
@@ -372,6 +393,100 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
                         ),
                         0,
                     )
+
+    async def test_short_page_is_retried_until_complete(self: Self) -> None:
+        """Accept a page once a retry returns its full record count.
+
+        The truncated first response must not be queued or checkpointed,
+        and the completed retry must make the page skippable on resume.
+        """
+        transport = FakeNvd()
+        transport.short_page_attempts = 1
+        with self.assertRaises(SimulatedInterruptError):
+            await self.run_update(transport, reference_error=True)
+        first = transport.page_requests[0]
+        self.assertEqual(transport.page_requests.count(first), 2)
+        transport.page_requests.clear()
+        await self.run_update(transport)
+        self.assertEqual(transport.page_requests, [])
+
+    async def test_persistent_short_page_fails_without_checkpoint(
+        self: Self,
+    ) -> None:
+        """Give up after the retry budget and keep no checkpoint.
+
+        The failing page must be requested MAX_HTTP_RETRIES + 1 times.
+        """
+        transport = FakeNvd()
+        transport.short_page = True
+        with self.assertRaises(ExceptionGroup):
+            await self.run_update(transport)
+        first = transport.page_requests[0]
+        self.assertEqual(
+            transport.page_requests.count(first), MAX_HTTP_RETRIES + 1
+        )
+        async with Database(self.path) as database:
+            self.assertEqual(
+                await database.session.scalar(
+                    select(func.count()).select_from(NvdPageModel)
+                ),
+                0,
+            )
+
+    async def test_short_page_retry_matches_clean_run_rows(
+        self: Self,
+    ) -> None:
+        """Match clean-run row counts after several short-page retries.
+
+        Retried pages must neither duplicate products nor lose records.
+        """
+        await self.run_update(FakeNvd())
+        async with Database(self.path) as database:
+            expected = (
+                await database.session.scalar(
+                    select(func.count()).select_from(ProductModel)
+                ),
+                await database.session.scalar(
+                    select(func.count()).select_from(CveModel)
+                ),
+                await database.session.scalar(
+                    select(func.count()).select_from(NvdPageModel)
+                ),
+            )
+        self.path = Path(self.directory.name) / "second.db"
+        self.args = DatabaseArguments(database=self.path, skip_scrape=True)
+        async with Database(self.path) as database:
+            await database.setup()
+        transport = FakeNvd()
+        transport.short_page_attempts = 2
+        await self.run_update(transport)
+        async with Database(self.path) as database:
+            actual = (
+                await database.session.scalar(
+                    select(func.count()).select_from(ProductModel)
+                ),
+                await database.session.scalar(
+                    select(func.count()).select_from(CveModel)
+                ),
+                await database.session.scalar(
+                    select(func.count()).select_from(NvdPageModel)
+                ),
+            )
+            self.assertEqual(actual, expected)
+            identity = (
+                ProductModel.vendor,
+                ProductModel.product,
+                ProductModel.version,
+                ProductModel.version_update,
+            )
+            duplicates = (
+                await database.session.execute(
+                    select(*identity, func.count())
+                    .group_by(*identity)
+                    .having(func.count() > 1)
+                )
+            ).all()
+            self.assertEqual(duplicates, [])
 
     async def test_page_failure_rolls_back_data_and_checkpoint(
         self: Self,
