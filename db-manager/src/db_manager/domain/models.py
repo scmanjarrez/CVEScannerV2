@@ -297,10 +297,17 @@ class NvdPageMetadataResponse(NvdMetadataResponse):
     Attributes:
         total_results: Number of records matching the query.
         start_index: Offset of the first record in this response.
+        results_per_page: Number of records NVD actually returned, if sent.
     """
 
     start_index: int = Field(
         alias="startIndex", ge=0, description="Actual response page offset."
+    )
+    results_per_page: int | None = Field(
+        default=None,
+        alias="resultsPerPage",
+        ge=0,
+        description="Number of records NVD actually returned, if sent.",
     )
 
 
@@ -567,12 +574,19 @@ class NvdPageBatch(ImmutableModel):
         collection: Endpoint, page size, and filter identifying the query.
         start_index: Zero-based offset of the downloaded page.
         commands: Validated records to commit before marking the page done.
+        checkpoint: Whether to record the page as committed for resume.
     """
 
     collection: str = Field(description="Stable NVD collection query key.")
     start_index: int = Field(ge=0, description="Page offset in the query.")
     commands: list[DatabaseCommand] = Field(
         description="Database commands belonging to this complete page."
+    )
+    checkpoint: bool = Field(
+        default=True,
+        description=(
+            "Whether to record the page as committed so resume can skip it."
+        ),
     )
 
 

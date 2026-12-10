@@ -43,7 +43,8 @@ async def flush_database_commands(
     Args:
         database: Active asynchronous database session.
         commands: Typed database commands collected from API tasks.
-        page: Optional page checkpoint committed with these commands.
+        page: Optional page whose data is committed with these commands.
+            Its checkpoint is recorded only when the page flag is set.
 
     Raises:
         LookupError: If an association references a missing database record.
@@ -132,7 +133,7 @@ async def flush_database_commands(
     await database.insert_aliases(aliases)
     await database.insert_referenced_exploits(referenced_exploits)
     await database.insert_referenced_metasploits(referenced_metasploit)
-    if page is not None:
+    if page is not None and page.checkpoint:
         await database.mark_nvd_page(page.collection, page.start_index)
     await database.commit()
 

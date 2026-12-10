@@ -201,6 +201,7 @@ class NvdPageRequest(ImmutableModel):
         populate: Whether to build a database from scratch.
         collection: Stable endpoint, page size, and date filter query key.
         start_index: Page offset used to record durable completion.
+        final: Whether this is the last page of the collection walk.
     """
 
     url: str = Field(description="Complete URL for the NVD page request.")
@@ -216,6 +217,9 @@ class NvdPageRequest(ImmutableModel):
 
     collection: str = Field(description="Stable NVD collection query key.")
     start_index: int = Field(ge=0, description="Zero-based NVD page offset.")
+    final: bool = Field(
+        description="Whether this is the last page of the collection walk."
+    )
 
 
 def now() -> str:
@@ -519,7 +523,7 @@ def _cve_commands(
 async def _fetch_nvd_page(
     request: NvdPageRequest,
     context: NvdRequestContext,
-) -> tuple[int, list[DatabaseCommand]]:
+) -> tuple[int, list[DatabaseCommand], bool]:
     """Download one NVD page once and convert it to database commands.
 
     Args:
@@ -527,7 +531,8 @@ async def _fetch_nvd_page(
         context: Shared HTTP and rate-limit dependencies.
 
     Returns:
-        The number of NVD records in the page and their database commands.
+        The number of NVD records in the page, their database commands,
+        and whether NVD confirmed that count as its resultsPerPage value.
 
     Raises:
         RuntimeError: If NVD times out, errors, or sends invalid JSON.
@@ -559,12 +564,15 @@ async def _fetch_nvd_page(
         message = f"NVD returned a different page: {request.url}"
         raise RuntimeError(message)
     if request.endpoint == "cpes":
-        return cpe_commands(response.content, request.url)
-    return _cve_commands(
-        response.content,
-        request.url,
-        populate=request.populate,
-    )
+        count, commands = cpe_commands(response.content, request.url)
+    else:
+        count, commands = _cve_commands(
+            response.content,
+            request.url,
+            populate=request.populate,
+        )
+    confirmed = metadata.results_per_page == count
+    return count, commands, confirmed
 
 
 async def _query_api(
@@ -577,11 +585,20 @@ async def _query_api(
     """Fetch one NVD page asynchronously and queue its database rows.
 
     Short pages are retried up to MAX_HTTP_RETRIES times, because NVD
-    occasionally answers HTTP 200 with a truncated page. Only a complete
-    page is queued.
+    occasionally answers HTTP 200 with a truncated page. A short page that
+    NVD confirms through resultsPerPage is accepted without retrying and
+    queued with a warning, since NVD itself announced that count. Any other
+    short page is never queued.
+
+    Only the last page of the collection walk may be accepted short. An
+    intermediate short page could hide skipped records, so it is retried
+    even when NVD confirms it, and fails if it stays short. An accepted
+    short page is queued without a checkpoint, so resuming requests it
+    again.
 
     Args:
-        request: NVD URL, page size, endpoint type, and population mode.
+        request: NVD URL, page size, endpoint type, population mode, and
+            whether the page is the final one of the collection.
         context: Shared HTTP, rate-limit, and writer dependencies.
         semaphore: Maximum number of active NVD page requests.
         progress: Rich progress display for the current collection.
@@ -597,23 +614,48 @@ async def _query_api(
     succeeded = False
     try:
         async with semaphore:
-            count, commands = await _fetch_nvd_page(request, context)
+            count, commands, confirmed = await _fetch_nvd_page(
+                request,
+                context,
+            )
+            accepted_short = confirmed and request.final
             for attempt in range(MAX_HTTP_RETRIES):
-                if count >= request.batch:
+                if count >= request.batch or accepted_short:
                     break
                 backoff = HTTP_RETRY_BACKOFF_BASE_SECONDS * 2.0**attempt
                 await asyncio.sleep(backoff)
-                count, commands = await _fetch_nvd_page(request, context)
+                count, commands, confirmed = await _fetch_nvd_page(
+                    request,
+                    context,
+                )
+                accepted_short = confirmed and request.final
             # Hand the writer a complete page, never half a CVE replacement.
-            if count < request.batch:
+            if count < request.batch and not accepted_short:
                 reason = f"incomplete page ({count}/{request.batch})"
                 message = f"NVD returned an {reason}: {request.url}"
                 raise RuntimeError(message)
+            checkpoint = count >= request.batch
+            if not checkpoint:
+                details = ", ".join(
+                    [
+                        f"endpoint={request.endpoint}",
+                        f"start_index={request.start_index}",
+                        f"count={count}",
+                        f"batch={request.batch}",
+                    ]
+                )
+                note = (
+                    f"NVD confirmed a short final page: {details}. "
+                    "It is not checkpointed and will be requested again "
+                    "on resume."
+                )
+                console.print(f"[yellow]{note}[/]")
             await context.queue.put(
                 NvdPageBatch(
                     collection=request.collection,
                     start_index=request.start_index,
                     commands=commands,
+                    checkpoint=checkpoint,
                 )
             )
             await wait_for_writer_flush(context.queue, context.writer_task)
@@ -696,6 +738,7 @@ async def _query_nvd_collection(
             populate=request.populate,
             collection=collection,
             start_index=start_index,
+            final=(start_index + request.page_size >= request.total_results),
         )
         for start_index in range(
             0,
