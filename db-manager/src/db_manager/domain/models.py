@@ -108,16 +108,18 @@ class NvdConfiguration(ExternalDataModel):
 
     Attributes:
         operator: Logical operator joining the top-level nodes, if present.
-        nodes: Configuration nodes to inspect.
+        nodes: Configuration nodes to inspect, or None when NVD omits them.
     """
 
     operator: str | None = Field(
         default=None,
         description="Logical operator joining the top-level nodes.",
     )
-    nodes: list[NvdConfigurationNode] = Field(
-        default_factory=list[NvdConfigurationNode],
-        description="Configuration nodes to inspect.",
+    nodes: list[NvdConfigurationNode] | None = Field(
+        default=None,
+        description=(
+            "Configuration nodes to inspect; None when NVD omits them."
+        ),
     )
 
 

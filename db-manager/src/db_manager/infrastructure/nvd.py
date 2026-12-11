@@ -393,7 +393,7 @@ def _append_affected_products(
         ValueError: If a CPE criteria string is unsupported or incomplete.
     """
     for config_idx, configuration in enumerate(configurations):
-        for node in configuration.nodes:
+        for node in configuration.nodes or []:
             for identity, bounds in parse_node(node):
                 if identity[0] != "a":
                     continue
@@ -453,6 +453,9 @@ def _append_cve_record(
 ) -> None:
     """Append one CVE and its scores, affected products, and references.
 
+    A CVE with a configuration lacking nodes is skipped with a warning,
+    so its existing records are kept instead of being deleted.
+
     Args:
         cve: Validated CVE fields returned by NVD.
         commands: Database commands receiving the new records.
@@ -462,6 +465,15 @@ def _append_cve_record(
         ValueError: If a CPE criteria string is unsupported or incomplete.
     """
     cve_id = cve.id
+    missing_nodes = any(
+        configuration.nodes is None for configuration in cve.configurations
+    )
+    if missing_nodes:
+        console.print(
+            f"[yellow]NVD sent a configuration without nodes for {cve_id}; "
+            "keeping existing data[/]"
+        )
+        return
     if not populate:
         # NVD's modified feed also contains existing CVEs. Clear old
         # associations before rebuilding each CVE.
@@ -490,6 +502,8 @@ def cve_commands(
     populate: bool,
 ) -> tuple[int, list[DatabaseCommand]]:
     """Validate one NVD CVE page and build its vulnerability commands.
+
+    CVEs with malformed configurations are counted but produce no commands.
 
     Args:
         content: Response body returned by NVD.
