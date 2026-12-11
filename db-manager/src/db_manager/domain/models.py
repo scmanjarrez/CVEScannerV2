@@ -108,15 +108,18 @@ class NvdConfiguration(ExternalDataModel):
 
     Attributes:
         operator: Logical operator joining the top-level nodes, if present.
-        nodes: Configuration nodes to inspect.
+        nodes: Configuration nodes to inspect, or None when NVD omits them.
     """
 
     operator: str | None = Field(
         default=None,
         description="Logical operator joining the top-level nodes.",
     )
-    nodes: list[NvdConfigurationNode] = Field(
-        description="Configuration nodes to inspect."
+    nodes: list[NvdConfigurationNode] | None = Field(
+        default=None,
+        description=(
+            "Configuration nodes to inspect; None when NVD omits them."
+        ),
     )
 
 
@@ -559,11 +562,20 @@ class NvdSyncState(ImmutableModel):
     Attributes:
         sync_time: UTC cutoff retained until the whole update succeeds.
         queries: Fixed modified-date windows, or an empty full-catalog query.
+        populate: Whether the interrupted synchronization was building a new
+            database.
     """
 
     sync_time: str = Field(description="Original UTC synchronization cutoff.")
     queries: list[str] = Field(
         min_length=1, description="Fixed NVD query windows."
+    )
+    populate: bool = Field(
+        default=False,
+        description=(
+            "Whether the interrupted synchronization was building a new "
+            "database."
+        ),
     )
 
 
