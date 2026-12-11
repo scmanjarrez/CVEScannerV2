@@ -116,7 +116,8 @@ class NvdConfiguration(ExternalDataModel):
         description="Logical operator joining the top-level nodes.",
     )
     nodes: list[NvdConfigurationNode] = Field(
-        description="Configuration nodes to inspect."
+        default_factory=list[NvdConfigurationNode],
+        description="Configuration nodes to inspect.",
     )
 
 

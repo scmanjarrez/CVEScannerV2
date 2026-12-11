@@ -19,7 +19,13 @@ from rich.console import Console
 from sqlalchemy import select
 
 from db_manager.application.updater import run_database
-from db_manager.domain.models import DatabaseArguments
+from db_manager.domain.models import (
+    AffectedRecord,
+    CveRecord,
+    DatabaseArguments,
+    DeleteCveRecord,
+)
+from db_manager.infrastructure.nvd import cve_commands
 from db_manager.infrastructure.storage import (
     AffectedModel,
     ConditionModel,
@@ -101,6 +107,33 @@ def _cpe_page() -> dict[str, object]:
         "startIndex": 0,
         "products": [{"cpe": {"cpeName": name}} for name in names],
     }
+
+
+EMPTY_CVE: str = "CVE-2026-2003"
+CVE_URL: str = "https://services.nvd.nist.gov/rest/json/cves/2.0"
+
+
+def _single_cve_bytes(configurations: list[dict[str, object]]) -> bytes:
+    """Build a raw NVD CVE page holding one Analyzed record.
+
+    Args:
+        configurations: Configuration objects attached to the CVE.
+
+    Returns:
+        UTF-8 encoded JSON response for the CVE endpoint.
+    """
+    cve = {
+        "id": EMPTY_CVE,
+        "vulnStatus": "Analyzed",
+        "published": "2026-01-01T00:00:00.000",
+        "configurations": configurations,
+    }
+    page = {
+        "totalResults": 1,
+        "startIndex": 0,
+        "vulnerabilities": [{"cve": cve}],
+    }
+    return json.dumps(page).encode("utf-8")
 
 
 def _write_scope(
@@ -229,3 +262,55 @@ class ConditionImportTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(sorted(affected), sorted([AND_CVE, OR_CVE]))
         self.assertEqual(multiaffected, [])
+
+
+class EmptyConfigurationUpdateTests(unittest.TestCase):
+    """Check that a CVE with an empty configuration can be updated later.
+
+    Call the NVD CVE command builder directly; no database or network is
+    needed to inspect the emitted commands.
+    """
+
+    def test_empty_configuration_creates_cve_without_affected(
+        self: Self,
+    ) -> None:
+        """Process an empty configuration without affected products.
+
+        The CVE gets its score record, but no affected or condition row is
+        emitted for the empty configuration object.
+        """
+        _, commands = cve_commands(
+            _single_cve_bytes([{}]), CVE_URL, populate=True
+        )
+        self.assertEqual([type(command) for command in commands], [CveRecord])
+        cve_records = [c for c in commands if isinstance(c, CveRecord)]
+        self.assertEqual(cve_records[0].cve_id, EMPTY_CVE)
+
+    def test_incremental_update_replaces_empty_configuration(
+        self: Self,
+    ) -> None:
+        """Rebuild the CVE with real configurations in incremental mode.
+
+        The commands must delete the old associations first, then emit the
+        CVE record and the exact affected product for the vulnerable CPE.
+        """
+        configurations: list[dict[str, object]] = [
+            {
+                "nodes": [
+                    {
+                        "operator": "OR",
+                        "cpeMatch": [
+                            {"vulnerable": True, "criteria": PHP_CPE}
+                        ],
+                    }
+                ],
+            }
+        ]
+        _, commands = cve_commands(
+            _single_cve_bytes(configurations), CVE_URL, populate=False
+        )
+        kinds = [type(command) for command in commands]
+        self.assertEqual(kinds[:2], [DeleteCveRecord, CveRecord])
+        affected = [c for c in commands if isinstance(c, AffectedRecord)]
+        self.assertEqual(len(affected), 1)
+        self.assertEqual(affected[0].cve_id, EMPTY_CVE)

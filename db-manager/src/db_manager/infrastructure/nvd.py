@@ -483,7 +483,7 @@ def _append_cve_record(
     _append_exploit_references(cve_id, cve.references, commands)
 
 
-def _cve_commands(
+def cve_commands(
     content: bytes,
     url: str,
     *,
@@ -566,7 +566,7 @@ async def _fetch_nvd_page(
     if request.endpoint == "cpes":
         count, commands = cpe_commands(response.content, request.url)
     else:
-        count, commands = _cve_commands(
+        count, commands = cve_commands(
             response.content,
             request.url,
             populate=request.populate,
@@ -1132,7 +1132,7 @@ def _raw_page_commands(
     if job.endpoint == "cpes":
         count, commands = cpe_commands(content, url)
     else:
-        count, commands = _cve_commands(
+        count, commands = cve_commands(
             content,
             url,
             populate=job.populate,
