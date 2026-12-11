@@ -944,7 +944,7 @@ async def update_db(
     if pending is not None:
         sync_time = pending.sync_time
         extra_queries = pending.queries
-        populate = False
+        populate = pending.populate
         console.print(
             f"[bold cyan]Resuming NVD synchronization from {sync_time}…[/]"
         )
@@ -971,7 +971,11 @@ async def update_db(
     if pending is None:
         async with Database(args.database) as database:
             await database.save_nvd_sync(
-                NvdSyncState(sync_time=sync_time, queries=extra_queries)
+                NvdSyncState(
+                    sync_time=sync_time,
+                    queries=extra_queries,
+                    populate=populate,
+                )
             )
 
     for extra in extra_queries:

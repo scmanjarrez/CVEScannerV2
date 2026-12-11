@@ -562,11 +562,20 @@ class NvdSyncState(ImmutableModel):
     Attributes:
         sync_time: UTC cutoff retained until the whole update succeeds.
         queries: Fixed modified-date windows, or an empty full-catalog query.
+        populate: Whether the interrupted synchronization was building a new
+            database.
     """
 
     sync_time: str = Field(description="Original UTC synchronization cutoff.")
     queries: list[str] = Field(
         min_length=1, description="Fixed NVD query windows."
+    )
+    populate: bool = Field(
+        default=False,
+        description=(
+            "Whether the interrupted synchronization was building a new "
+            "database."
+        ),
     )
 
 
