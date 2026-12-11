@@ -453,8 +453,10 @@ def _append_cve_record(
 ) -> None:
     """Append one CVE and its scores, affected products, and references.
 
-    A CVE with a configuration lacking nodes is skipped with a warning,
-    so its existing records are kept instead of being deleted.
+    In incremental mode, a CVE with a configuration lacking nodes is
+    skipped with a warning, so its existing records are kept instead of
+    being deleted. In populate mode, the CVE is imported with only its
+    valid configurations, because there are no existing records to keep.
 
     Args:
         cve: Validated CVE fields returned by NVD.
@@ -468,12 +470,17 @@ def _append_cve_record(
     missing_nodes = any(
         configuration.nodes is None for configuration in cve.configurations
     )
-    if missing_nodes:
+    if missing_nodes and not populate:
         console.print(
             f"[yellow]NVD sent a configuration without nodes for {cve_id}; "
             "keeping existing data[/]"
         )
         return
+    if missing_nodes:
+        console.print(
+            f"[yellow]NVD sent a configuration without nodes for {cve_id}; "
+            "importing its valid configurations only[/]"
+        )
     if not populate:
         # NVD's modified feed also contains existing CVEs. Clear old
         # associations before rebuilding each CVE.
@@ -503,7 +510,9 @@ def cve_commands(
 ) -> tuple[int, list[DatabaseCommand]]:
     """Validate one NVD CVE page and build its vulnerability commands.
 
-    CVEs with malformed configurations are counted but produce no commands.
+    In incremental mode, CVEs with a configuration lacking nodes are counted
+    but produce no commands. In populate mode, their valid configurations
+    are still imported.
 
     Args:
         content: Response body returned by NVD.

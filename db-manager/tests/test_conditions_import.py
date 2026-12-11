@@ -317,20 +317,68 @@ class EmptyConfigurationUpdateTests(unittest.TestCase):
     """
 
     def test_missing_nodes_emits_no_commands(self: Self) -> None:
-        """Skip a configuration without nodes in both population modes.
+        """Skip a configuration without nodes in incremental mode.
 
         The CVE is counted but neither deleted nor created, so its existing
         records are kept.
         """
-        for populate in (True, False):
-            with self.subTest(populate=populate):
-                count, commands = cve_commands(
-                    _single_cve_bytes([{}]),
-                    CVE_URL,
-                    populate=populate,
-                )
-                self.assertEqual(count, 1)
-                self.assertEqual(commands, [])
+        count, commands = cve_commands(
+            _single_cve_bytes([{}]),
+            CVE_URL,
+            populate=False,
+        )
+        self.assertEqual(count, 1)
+        self.assertEqual(commands, [])
+
+    def test_mixed_configurations_populate_valid_one(self: Self) -> None:
+        """Import only the valid configuration when populating a database.
+
+        The CVE has an empty configuration and a vulnerable one. The CVE
+        record and the affected product of the valid one are emitted, with
+        no deletion and no error.
+        """
+        content = _page_bytes(
+            [_cve_dict(EMPTY_CVE, [{}, *_vulnerable_configurations()])]
+        )
+        count, commands = cve_commands(content, CVE_URL, populate=True)
+        self.assertEqual(count, 1)
+        kinds = [type(command) for command in commands]
+        self.assertIn(CveRecord, kinds)
+        self.assertNotIn(DeleteCveRecord, kinds)
+        affected = [c for c in commands if isinstance(c, AffectedRecord)]
+        self.assertEqual(len(affected), 1)
+        self.assertEqual(affected[0].cve_id, EMPTY_CVE)
+
+    def test_mixed_configurations_incremental_skips(self: Self) -> None:
+        """Keep existing data for a CVE with a configuration lacking nodes.
+
+        The same mixed CVE produces no commands in incremental mode, so
+        its existing records are not touched.
+        """
+        content = _page_bytes(
+            [_cve_dict(EMPTY_CVE, [{}, *_vulnerable_configurations()])]
+        )
+        count, commands = cve_commands(content, CVE_URL, populate=False)
+        self.assertEqual(count, 1)
+        self.assertEqual(commands, [])
+
+    def test_only_empty_configuration_populates_cve_without_affected(
+        self: Self,
+    ) -> None:
+        """Emit the CVE record but no affected product when populating.
+
+        The single configuration has no nodes, so there is no valid
+        configuration to import and no affected product is emitted.
+        """
+        count, commands = cve_commands(
+            _single_cve_bytes([{}]),
+            CVE_URL,
+            populate=True,
+        )
+        self.assertEqual(count, 1)
+        kinds = [type(command) for command in commands]
+        self.assertIn(CveRecord, kinds)
+        self.assertNotIn(AffectedRecord, kinds)
 
     def test_explicit_empty_nodes_retires_cve(self: Self) -> None:
         """Retire the CVE when NVD explicitly lists no configuration nodes.
