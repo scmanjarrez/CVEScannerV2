@@ -39,6 +39,7 @@ from db_manager.infrastructure.writer import populate_database_worker
 
 _real_sleep = asyncio.sleep
 _INTERIOR_OFFSET = 2
+_FINAL_CPE_OFFSET = 4
 
 
 async def _skip_backoff(delay: float) -> None:
@@ -73,6 +74,8 @@ class FakeNvd:
         release: Event keeping the simulated request suspended.
         urls: Metadata and page URLs used to verify fixed query windows.
         confirmed_short_interior: Short cpes page at offset two, confirmed.
+        confirmed_truncated_attempts: Final cpes page responses still to be
+            returned with one record and a confirming resultsPerPage of one.
     """
 
     def __init__(self: Self, fail_endpoint: str | None = None) -> None:
@@ -92,6 +95,7 @@ class FakeNvd:
         self.release = asyncio.Event()
         self.urls: list[str] = []
         self.confirmed_short_interior: bool = False
+        self.confirmed_truncated_attempts: int = 0
 
     async def get(
         self: Self,
@@ -184,10 +188,31 @@ class FakeNvd:
                 payload["resultsPerPage"] = stop - start
         return httpx2.Response(200, content=json.dumps(payload).encode())
 
+    def _is_confirmed_truncated_final(
+        self: Self, endpoint: str, start: int, page_size: int
+    ) -> bool:
+        """Report whether a response is a truncated final cpes page.
+
+        Args:
+            endpoint: NVD collection name of the request.
+            start: Requested startIndex of the page.
+            page_size: Requested resultsPerPage of the page.
+
+        Returns:
+            True while the final cpes page must still be returned truncated.
+        """
+        return (
+            endpoint == "cpes"
+            and start == _FINAL_CPE_OFFSET
+            and page_size != 1
+            and self.page_requests.count((endpoint, start))
+            <= self.confirmed_truncated_attempts
+        )
+
     def _is_confirmed_short_interior(
         self: Self, endpoint: str, start: int, page_size: int
     ) -> bool:
-        """Report whether a response is the confirmed short interior page.
+        """Report whether a response is a confirmed short cpes page.
 
         Args:
             endpoint: NVD collection name of the request.
@@ -202,7 +227,7 @@ class FakeNvd:
             and endpoint == "cpes"
             and start == _INTERIOR_OFFSET
             and page_size != 1
-        )
+        ) or self._is_confirmed_truncated_final(endpoint, start, page_size)
 
     def _record_limit(
         self: Self, endpoint: str, start: int, page_size: int
@@ -503,8 +528,9 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
         """Accept an empty final page confirmed by resultsPerPage.
 
         The announced total exceeds the real records, so the page at offset
-        six is empty. It is accepted without retry but never checkpointed:
-        a resumed run requests exactly that page and no other, and yields the
+        six is empty. It is requested MAX_HTTP_RETRIES + 1 times before being
+        accepted, and it is never checkpointed: a resumed run requests exactly
+        that page, with the same retry budget, and no other, and yields the
         same rows as a clean run.
         """
         await self.run_update(FakeNvd())
@@ -525,11 +551,14 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
         transport.overcount_total = 2
         with self.assertRaises(SimulatedInterruptError):
             await self.run_update(transport, reference_error=True)
-        self.assertIn(("cpes", 6), transport.page_requests)
         self.assertEqual(
-            len(set(transport.page_requests)),
-            len(transport.page_requests),
+            transport.page_requests.count(("cpes", 6)),
+            MAX_HTTP_RETRIES + 1,
         )
+        other_pages = [
+            page for page in transport.page_requests if page != ("cpes", 6)
+        ]
+        self.assertEqual(len(set(other_pages)), len(other_pages))
         async with Database(self.path) as database:
             starts = (
                 await database.session.scalars(
@@ -539,7 +568,10 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(6, starts)
         transport.page_requests.clear()
         await self.run_update(transport)
-        self.assertEqual(transport.page_requests, [("cpes", 6)])
+        self.assertEqual(
+            transport.page_requests,
+            [("cpes", 6)] * (MAX_HTTP_RETRIES + 1),
+        )
         async with Database(self.path) as database:
             actual = (
                 await database.session.scalar(
@@ -629,6 +661,55 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
                 )
             ).all()
             self.assertEqual(duplicates, [])
+
+    async def test_confirmed_short_final_page_recovers_on_retry(
+        self: Self,
+    ) -> None:
+        """Accept the final cpes page once a retry returns it complete.
+
+        The first response for offset four is confirmed short with a single
+        record. The retry returns the full page, which is checkpointed. Rows
+        must match a clean run.
+        """
+        await self.run_update(FakeNvd())
+        async with Database(self.path) as database:
+            expected = (
+                await database.session.scalar(
+                    select(func.count()).select_from(ProductModel)
+                ),
+                await database.session.scalar(
+                    select(func.count()).select_from(CveModel)
+                ),
+            )
+        self.path = Path(self.directory.name) / "second.db"
+        self.args = DatabaseArguments(database=self.path, skip_scrape=True)
+        async with Database(self.path) as database:
+            await database.setup()
+        transport = FakeNvd()
+        transport.confirmed_truncated_attempts = 1
+        with self.assertRaises(SimulatedInterruptError):
+            await self.run_update(transport, reference_error=True)
+        self.assertEqual(transport.page_requests.count(("cpes", 4)), 2)
+        async with Database(self.path) as database:
+            starts = (
+                await database.session.scalars(
+                    select(NvdPageModel.start_index)
+                )
+            ).all()
+        self.assertIn(4, starts)
+        transport.page_requests.clear()
+        await self.run_update(transport)
+        self.assertNotIn(("cpes", 4), transport.page_requests)
+        async with Database(self.path) as database:
+            actual = (
+                await database.session.scalar(
+                    select(func.count()).select_from(ProductModel)
+                ),
+                await database.session.scalar(
+                    select(func.count()).select_from(CveModel)
+                ),
+            )
+            self.assertEqual(actual, expected)
 
     async def test_page_failure_rolls_back_data_and_checkpoint(
         self: Self,
