@@ -584,17 +584,18 @@ async def _query_api(
 ) -> None:
     """Fetch one NVD page asynchronously and queue its database rows.
 
-    Short pages are retried up to MAX_HTTP_RETRIES times, because NVD
-    occasionally answers HTTP 200 with a truncated page. A short page that
-    NVD confirms through resultsPerPage is accepted without retrying and
-    queued with a warning, since NVD itself announced that count. Any other
-    short page is never queued.
+    Every short page is retried up to MAX_HTTP_RETRIES times, because NVD
+    occasionally answers HTTP 200 with a truncated page and a retry can
+    return the missing records. A short page is never accepted before its
+    retries are exhausted, even when NVD confirms its count through
+    resultsPerPage.
 
-    Only the last page of the collection walk may be accepted short. An
-    intermediate short page could hide skipped records, so it is retried
-    even when NVD confirms it, and fails if it stays short. An accepted
-    short page is queued without a checkpoint, so resuming requests it
-    again.
+    After the retries, only the last page of the collection walk may be
+    accepted short, and only when its final reading is confirmed by NVD
+    through resultsPerPage. Such a page is queued with a warning and
+    without a checkpoint, so resuming requests it again. Any other short
+    page fails, because an intermediate short page could hide skipped
+    records.
 
     Args:
         request: NVD URL, page size, endpoint type, population mode, and
@@ -620,7 +621,7 @@ async def _query_api(
             )
             accepted_short = confirmed and request.final
             for attempt in range(MAX_HTTP_RETRIES):
-                if count >= request.batch or accepted_short:
+                if count >= request.batch:
                     break
                 backoff = HTTP_RETRY_BACKOFF_BASE_SECONDS * 2.0**attempt
                 await asyncio.sleep(backoff)
@@ -645,7 +646,8 @@ async def _query_api(
                     ]
                 )
                 note = (
-                    f"NVD confirmed a short final page: {details}. "
+                    "NVD confirmed a short final page after "
+                    f"{MAX_HTTP_RETRIES} retries: {details}. "
                     "It is not checkpointed and will be requested again "
                     "on resume."
                 )
