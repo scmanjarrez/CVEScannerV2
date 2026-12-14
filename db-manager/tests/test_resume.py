@@ -26,10 +26,12 @@ from db_manager.domain.models import (
     CveRecord,
     DatabaseArguments,
     NvdPageBatch,
+    NvdSyncState,
     WorkerCommand,
 )
 from db_manager.infrastructure.network import AsyncRateLimiter
 from db_manager.infrastructure.storage import (
+    AffectedModel,
     CveModel,
     Database,
     NvdPageModel,
@@ -40,6 +42,8 @@ from db_manager.infrastructure.writer import populate_database_worker
 _real_sleep = asyncio.sleep
 _INTERIOR_OFFSET = 2
 _FINAL_CPE_OFFSET = 4
+_MALFORMED_CVE_OFFSET = 4
+_MALFORMED_CVE_ID = "CVE-2026-1004"
 
 
 async def _skip_backoff(delay: float) -> None:
@@ -76,6 +80,9 @@ class FakeNvd:
         confirmed_short_interior: Short cpes page at offset two, confirmed.
         confirmed_truncated_attempts: Final cpes page responses still to be
             returned with one record and a confirming resultsPerPage of one.
+        malformed_configuration_cve: Whether one CVE on the page after the
+            second cves page has a configuration without nodes before its
+            valid configuration. The cves collection then has one more page.
     """
 
     def __init__(self: Self, fail_endpoint: str | None = None) -> None:
@@ -96,6 +103,7 @@ class FakeNvd:
         self.urls: list[str] = []
         self.confirmed_short_interior: bool = False
         self.confirmed_truncated_attempts: int = 0
+        self.malformed_configuration_cve: bool = False
 
     async def get(
         self: Self,
@@ -126,7 +134,7 @@ class FakeNvd:
         endpoint = parsed.path.split("/")[-2]
         start = int(parameters["startIndex"][0])
         page_size = int(parameters["resultsPerPage"][0])
-        total = 6 if endpoint == "cpes" else 4
+        total = self._total(endpoint)
         payload: dict[str, object] = {
             "totalResults": total,
             "startIndex": start,
@@ -156,37 +164,62 @@ class FakeNvd:
             ]
         else:
             payload["vulnerabilities"] = [
-                {
-                    "cve": {
-                        "id": f"CVE-2026-{1000 + i}",
-                        "vulnStatus": "Analyzed",
-                        "published": "2026-01-01T00:00:00.000",
-                        "configurations": [
-                            {
-                                "nodes": [
-                                    {
-                                        "cpeMatch": [
-                                            {
-                                                "vulnerable": True,
-                                                "criteria": (
-                                                    "cpe:2.3:a:vendor:"
-                                                    f"product:{i}:*"
-                                                ),
-                                            }
-                                        ]
-                                    }
-                                ]
-                            }
-                        ],
-                    }
-                }
-                for i in range(start, stop)
+                self._cve_entry(i) for i in range(start, stop)
             ]
         if endpoint == "cpes" and self.overcount_total > 0:
             payload["totalResults"] = total + self.overcount_total
             if page_size != 1:
                 payload["resultsPerPage"] = stop - start
         return httpx2.Response(200, content=json.dumps(payload).encode())
+
+    def _total(self: Self, endpoint: str) -> int:
+        """Return the number of records announced for a collection.
+
+        Args:
+            endpoint: NVD collection name of the request.
+
+        Returns:
+            Six for cpes or for a malformed-configuration scenario, else four.
+        """
+        if endpoint == "cpes" or self.malformed_configuration_cve:
+            return 6
+        return 4
+
+    def _cve_entry(self: Self, index: int) -> dict[str, object]:
+        """Build one synthetic analyzed CVE with a vulnerable criteria.
+
+        Args:
+            index: Sequential number used to derive the CVE and product.
+
+        Returns:
+            An NVD vulnerability entry, optionally with a malformed
+            configuration that lacks nodes before the valid one.
+        """
+        valid: dict[str, object] = {
+            "nodes": [
+                {
+                    "cpeMatch": [
+                        {
+                            "vulnerable": True,
+                            "criteria": (
+                                f"cpe:2.3:a:vendor:product:{index}:*"
+                            ),
+                        }
+                    ]
+                }
+            ]
+        }
+        configurations: list[dict[str, object]] = [valid]
+        if self.malformed_configuration_cve and index == _MALFORMED_CVE_OFFSET:
+            configurations = [{}, valid]
+        return {
+            "cve": {
+                "id": f"CVE-2026-{1000 + index}",
+                "vulnStatus": "Analyzed",
+                "published": "2026-01-01T00:00:00.000",
+                "configurations": configurations,
+            }
+        }
 
     def _is_confirmed_truncated_final(
         self: Self, endpoint: str, start: int, page_size: int
@@ -832,3 +865,114 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
                         collection, total, 2, incremental=incremental
                     )
                     self.assertEqual(completed, set())
+
+    async def affected_products(
+        self: Self, cve_id: str
+    ) -> list[tuple[str | None, str | None]]:
+        """Return the vendor and product pairs affected by a CVE.
+
+        Args:
+            cve_id: CVE identifier whose affected products are queried.
+
+        Returns:
+            Vendor and product name pairs linked to the CVE.
+        """
+        async with Database(self.path) as database:
+            rows = await database.session.execute(
+                select(ProductModel.vendor, ProductModel.product)
+                .join(
+                    AffectedModel,
+                    AffectedModel.product_id == ProductModel.product_id,
+                )
+                .where(AffectedModel.cve_id == cve_id)
+            )
+            return [(vendor, product) for vendor, product in rows]
+
+    async def test_resumed_full_build_imports_valid_configurations(
+        self: Self,
+    ) -> None:
+        """Import the valid configuration of a malformed CVE after resuming.
+
+        The malformed CVE lies after the interrupted page, so the resumed
+        build must fetch it and keep the affected product of its valid
+        configuration.
+        """
+        self.path = Path(self.directory.name) / "fresh.db"
+        self.args = DatabaseArguments(database=self.path, skip_scrape=True)
+        transport = FakeNvd(fail_endpoint="cves")
+        transport.malformed_configuration_cve = True
+        with self.assertRaises(ExceptionGroup):
+            await self.run_update(transport)
+        async with Database(self.path) as database:
+            pending = await database.pending_nvd_sync()
+        self.assertIsNotNone(pending)
+        if pending is None:
+            self.fail("The interrupted synchronization was not saved")
+        self.assertTrue(pending.populate)
+        transport.fail_endpoint = None
+        transport.page_requests.clear()
+        await self.run_update(transport)
+        self.assertIn(("cves", _MALFORMED_CVE_OFFSET), transport.page_requests)
+        self.assertIn(
+            ("vendor", "product"),
+            await self.affected_products(_MALFORMED_CVE_ID),
+        )
+
+    async def test_resumed_incremental_update_skips_malformed_cve(
+        self: Self,
+    ) -> None:
+        """Keep the previous match of a malformed CVE on incremental resume.
+
+        The base is a completed full build containing the CVE. The resumed
+        incremental run must not drop the match it already had.
+        """
+        self.path = Path(self.directory.name) / "fresh.db"
+        self.args = DatabaseArguments(database=self.path, skip_scrape=True)
+        transport = FakeNvd()
+        transport.malformed_configuration_cve = True
+        with patch(
+            "db_manager.infrastructure.nvd.now",
+            return_value="2026-10-02T00:00:00.000Z",
+        ):
+            await self.run_update(transport)
+        self.assertIn(
+            ("vendor", "product"),
+            await self.affected_products(_MALFORMED_CVE_ID),
+        )
+        transport.fail_endpoint = "cves"
+        with (
+            patch(
+                "db_manager.infrastructure.nvd.now",
+                return_value="2026-10-08T00:00:00.000Z",
+            ),
+            self.assertRaises(ExceptionGroup),
+        ):
+            await self.run_update(transport)
+        async with Database(self.path) as database:
+            pending = await database.pending_nvd_sync()
+        self.assertIsNotNone(pending)
+        if pending is None:
+            self.fail("The interrupted synchronization was not saved")
+        self.assertFalse(pending.populate)
+        transport.fail_endpoint = None
+        with patch(
+            "db_manager.infrastructure.nvd.now",
+            return_value="2026-10-08T00:00:00.000Z",
+        ):
+            await self.run_update(transport)
+        self.assertIn(
+            ("vendor", "product"),
+            await self.affected_products(_MALFORMED_CVE_ID),
+        )
+
+    async def test_sync_state_without_populate_defaults_to_false(
+        self: Self,
+    ) -> None:
+        """Parse a legacy saved synchronization as an incremental one.
+
+        Checkpoints written before the populate flag existed omit it.
+        """
+        legacy = NvdSyncState.model_validate_json(
+            '{"sync_time": "2026-10-02T00:00:00.000Z", "queries": ["q"]}'
+        )
+        self.assertFalse(legacy.populate)

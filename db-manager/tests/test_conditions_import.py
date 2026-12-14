@@ -19,7 +19,13 @@ from rich.console import Console
 from sqlalchemy import select
 
 from db_manager.application.updater import run_database
-from db_manager.domain.models import DatabaseArguments
+from db_manager.domain.models import (
+    AffectedRecord,
+    CveRecord,
+    DatabaseArguments,
+    DeleteCveRecord,
+)
+from db_manager.infrastructure.nvd import cve_commands
 from db_manager.infrastructure.storage import (
     AffectedModel,
     ConditionModel,
@@ -101,6 +107,60 @@ def _cpe_page() -> dict[str, object]:
         "startIndex": 0,
         "products": [{"cpe": {"cpeName": name}} for name in names],
     }
+
+
+EMPTY_CVE: str = "CVE-2026-2003"
+VALID_CVE: str = "CVE-2026-2004"
+CVE_URL: str = "https://services.nvd.nist.gov/rest/json/cves/2.0"
+
+
+def _single_cve_bytes(configurations: list[dict[str, object]]) -> bytes:
+    """Build a raw NVD CVE page holding one Analyzed record.
+
+    Args:
+        configurations: Configuration objects attached to the CVE.
+
+    Returns:
+        UTF-8 encoded JSON response for the CVE endpoint.
+    """
+    return _page_bytes([_cve_dict(EMPTY_CVE, configurations)])
+
+
+def _cve_dict(
+    cve_id: str, configurations: list[dict[str, object]]
+) -> dict[str, object]:
+    """Build one raw NVD CVE object with the given configurations.
+
+    Args:
+        cve_id: Identifier of the CVE.
+        configurations: Configuration objects attached to the CVE.
+
+    Returns:
+        JSON-serializable CVE object as returned by NVD.
+    """
+    return {
+        "id": cve_id,
+        "vulnStatus": "Analyzed",
+        "published": "2026-01-01T00:00:00.000",
+        "configurations": configurations,
+    }
+
+
+def _page_bytes(cves: list[dict[str, object]]) -> bytes:
+    """Build a raw NVD CVE page holding the given CVE objects.
+
+    Args:
+        cves: Raw CVE objects placed in the page.
+
+    Returns:
+        UTF-8 encoded JSON response for the CVE endpoint.
+    """
+    page = {
+        "totalResults": len(cves),
+        "startIndex": 0,
+        "vulnerabilities": [{"cve": cve} for cve in cves],
+    }
+    return json.dumps(page).encode("utf-8")
 
 
 def _write_scope(
@@ -229,3 +289,155 @@ class ConditionImportTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(sorted(affected), sorted([AND_CVE, OR_CVE]))
         self.assertEqual(multiaffected, [])
+
+
+def _vulnerable_configurations() -> list[dict[str, object]]:
+    """Build one configuration with a vulnerable PHP CPE match.
+
+    Returns:
+        Raw NVD configuration list that yields one affected product.
+    """
+    return [
+        {
+            "nodes": [
+                {
+                    "operator": "OR",
+                    "cpeMatch": [{"vulnerable": True, "criteria": PHP_CPE}],
+                }
+            ],
+        }
+    ]
+
+
+class EmptyConfigurationUpdateTests(unittest.TestCase):
+    """Check CVE commands for empty and malformed configurations.
+
+    Call the NVD CVE command builder directly; no database or network is
+    needed to inspect the emitted commands.
+    """
+
+    def test_missing_nodes_emits_no_commands(self: Self) -> None:
+        """Skip a configuration without nodes in incremental mode.
+
+        The CVE is counted but neither deleted nor created, so its existing
+        records are kept.
+        """
+        count, commands = cve_commands(
+            _single_cve_bytes([{}]),
+            CVE_URL,
+            populate=False,
+        )
+        self.assertEqual(count, 1)
+        self.assertEqual(commands, [])
+
+    def test_mixed_configurations_populate_valid_one(self: Self) -> None:
+        """Import only the valid configuration when populating a database.
+
+        The CVE has an empty configuration and a vulnerable one. The CVE
+        record and the affected product of the valid one are emitted, with
+        no deletion and no error.
+        """
+        content = _page_bytes(
+            [_cve_dict(EMPTY_CVE, [{}, *_vulnerable_configurations()])]
+        )
+        count, commands = cve_commands(content, CVE_URL, populate=True)
+        self.assertEqual(count, 1)
+        kinds = [type(command) for command in commands]
+        self.assertIn(CveRecord, kinds)
+        self.assertNotIn(DeleteCveRecord, kinds)
+        affected = [c for c in commands if isinstance(c, AffectedRecord)]
+        self.assertEqual(len(affected), 1)
+        self.assertEqual(affected[0].cve_id, EMPTY_CVE)
+
+    def test_mixed_configurations_incremental_skips(self: Self) -> None:
+        """Keep existing data for a CVE with a configuration lacking nodes.
+
+        The same mixed CVE produces no commands in incremental mode, so
+        its existing records are not touched.
+        """
+        content = _page_bytes(
+            [_cve_dict(EMPTY_CVE, [{}, *_vulnerable_configurations()])]
+        )
+        count, commands = cve_commands(content, CVE_URL, populate=False)
+        self.assertEqual(count, 1)
+        self.assertEqual(commands, [])
+
+    def test_only_empty_configuration_populates_cve_without_affected(
+        self: Self,
+    ) -> None:
+        """Emit the CVE record but no affected product when populating.
+
+        The single configuration has no nodes, so there is no valid
+        configuration to import and no affected product is emitted.
+        """
+        count, commands = cve_commands(
+            _single_cve_bytes([{}]),
+            CVE_URL,
+            populate=True,
+        )
+        self.assertEqual(count, 1)
+        kinds = [type(command) for command in commands]
+        self.assertIn(CveRecord, kinds)
+        self.assertNotIn(AffectedRecord, kinds)
+
+    def test_explicit_empty_nodes_retires_cve(self: Self) -> None:
+        """Retire the CVE when NVD explicitly lists no configuration nodes.
+
+        The commands delete the old associations and emit the CVE record,
+        without any affected product.
+        """
+        empty_configurations: list[list[dict[str, object]]] = [
+            [{"nodes": []}],
+            [],
+        ]
+        for configurations in empty_configurations:
+            with self.subTest(configurations=configurations):
+                count, commands = cve_commands(
+                    _single_cve_bytes(configurations),
+                    CVE_URL,
+                    populate=False,
+                )
+                self.assertEqual(count, 1)
+                kinds = [type(command) for command in commands]
+                self.assertEqual(kinds, [DeleteCveRecord, CveRecord])
+
+    def test_incremental_update_after_malformed_configuration(
+        self: Self,
+    ) -> None:
+        """Rebuild the CVE after a malformed run with real configurations.
+
+        The malformed run emits nothing. The later run must delete the old
+        associations, emit the CVE record, and emit the vulnerable product.
+        """
+        _, skipped = cve_commands(
+            _single_cve_bytes([{}]), CVE_URL, populate=False
+        )
+        self.assertEqual(skipped, [])
+        _, commands = cve_commands(
+            _single_cve_bytes(_vulnerable_configurations()),
+            CVE_URL,
+            populate=False,
+        )
+        kinds = [type(command) for command in commands]
+        self.assertEqual(kinds[:2], [DeleteCveRecord, CveRecord])
+        affected = [c for c in commands if isinstance(c, AffectedRecord)]
+        self.assertEqual(len(affected), 1)
+        self.assertEqual(affected[0].cve_id, EMPTY_CVE)
+
+    def test_malformed_cve_does_not_block_valid_cve(self: Self) -> None:
+        """Process the valid CVE of a page that also holds a malformed one.
+
+        The page counts both CVEs, and only the valid CVE emits commands.
+        """
+        content = _page_bytes(
+            [
+                _cve_dict(EMPTY_CVE, [{}]),
+                _cve_dict(VALID_CVE, _vulnerable_configurations()),
+            ]
+        )
+        count, commands = cve_commands(content, CVE_URL, populate=False)
+        self.assertEqual(count, 2)
+        cve_ids = [c.cve_id for c in commands if isinstance(c, CveRecord)]
+        self.assertEqual(cve_ids, [VALID_CVE])
+        affected = [c for c in commands if isinstance(c, AffectedRecord)]
+        self.assertEqual([c.cve_id for c in affected], [VALID_CVE])

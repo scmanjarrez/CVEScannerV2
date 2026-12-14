@@ -258,20 +258,17 @@ def parse_conditions(config: NvdConfiguration) -> list[ParsedCondition]:
     Raises:
         ValueError: If a CPE criteria string is unsupported or incomplete.
     """
+    nodes = config.nodes or []
     is_and = config.operator == "AND" or any(
-        _has_and_operator(node) for node in config.nodes
+        _has_and_operator(node) for node in nodes
     )
     if not is_and:
         return []
     vulnerable = [
-        identity
-        for node in config.nodes
-        for identity, _bounds in parse_node(node)
+        identity for node in nodes for identity, _bounds in parse_node(node)
     ]
     platforms = [
-        identity
-        for node in config.nodes
-        for identity in _platform_identities(node)
+        identity for node in nodes for identity in _platform_identities(node)
     ]
     return [
         (product, platform) for product in vulnerable for platform in platforms
